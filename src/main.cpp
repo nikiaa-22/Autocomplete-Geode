@@ -143,17 +143,39 @@ class $modify(BotMenuLayer, MenuLayer) {
 class $modify(AutoBotPlayLayer, PlayLayer) {
     struct Fields {
         bool isHolding = false;
+        GameObject* triggeredOrb = nullptr;
     };
+
+    // Geometry Dash orb object IDs (yellow, blue, pink, green, black,
+    // dash, red, and spider orbs). Orbs are interactive objects, not hazards.
+    bool isOrb(GameObject* obj) {
+        if (!obj) return false;
+        switch (obj->m_objectID) {
+            case 36:   // yellow
+            case 84:   // blue
+            case 141:  // pink
+            case 1022: // green
+            case 1333: // black
+            case 1704: // dash
+            case 1751: // red
+            case 1816: // spider
+                return true;
+            default:
+                return false;
+        }
+    }
 
     void postUpdate(float dt) {
         PlayLayer::postUpdate(dt);
 
         if (!Mod::get()->getSettingValue<bool>("enabled")) {
+            m_fields->triggeredOrb = nullptr;
             releaseIfHolding();
             return;
         }
 
         if (!m_player1 || m_player1->m_isDead || m_hasCompletedLevel) {
+            m_fields->triggeredOrb = nullptr;
             releaseIfHolding();
             return;
         }
@@ -164,6 +186,8 @@ class $modify(AutoBotPlayLayer, PlayLayer) {
         bool dangerAhead = false;
         bool hazardAbove = false;
         bool hazardBelow = false;
+        GameObject* orbToHit = nullptr;
+        float nearestOrbX = std::numeric_limits<float>::max();
 
         if (m_objects) {
             for (auto* obj : CCArrayExt<GameObject*>(m_objects)) {
@@ -172,19 +196,36 @@ class $modify(AutoBotPlayLayer, PlayLayer) {
                 CCPoint objPos = obj->getPosition();
                 float dx = objPos.x - playerPos.x;
 
-                if (dx < -15.0f || dx > lookahead) continue;
-
-                if (obj->m_objectType == GameObjectType::Hazard) {
+                if (obj->m_objectType == GameObjectType::Hazard && dx >= -15.0f && dx <= lookahead) {
                     float dy = objPos.y - playerPos.y;
-
                     if (std::abs(dy) < 42.0f) {
                         dangerAhead = true;
                         if (dy >= 0) hazardAbove = true;
                         else hazardBelow = true;
                     }
                 }
+
+                // Trigger only when the player is close enough to activate the orb.
+                // The vertical check prevents pressing for orbs on a different route.
+                if (isOrb(obj) && dx >= -12.0f && dx <= 36.0f &&
+                    std::abs(objPos.y - playerPos.y) <= 55.0f && dx < nearestOrbX) {
+                    nearestOrbX = dx;
+                    orbToHit = obj;
+                }
             }
         }
+
+        // Make a fresh press on entering each orb's activation window. This matters
+        // when obstacle handling had already been holding Jump before reaching it.
+        if (orbToHit) {
+            if (m_fields->triggeredOrb != orbToHit) {
+                releaseIfHolding();
+                m_fields->triggeredOrb = orbToHit;
+                holdButton();
+            }
+            return;
+        }
+        m_fields->triggeredOrb = nullptr;
 
         handleGamemodeLogic(dangerAhead, hazardAbove, hazardBelow);
     }
@@ -229,6 +270,7 @@ class $modify(AutoBotPlayLayer, PlayLayer) {
     }
 
     void resetLevel() {
+        m_fields->triggeredOrb = nullptr;
         releaseIfHolding();
         PlayLayer::resetLevel();
     }
