@@ -217,14 +217,14 @@ class $modify(AutoBotPlayLayer, PlayLayer) {
         if (!Mod::get()->getSettingValue<bool>("enabled")) {
             m_fields->triggeredOrb = nullptr;
             releaseIfHolding();
-            if (m_fields->debugLabel) updateDebugOverlay(false, false, m_player1 ? m_player1->getPosition() : CCPoint::ZERO);
+            if (m_fields->debugLabel) updateDebugOverlay(false, false, m_player1 ? m_player1->getPosition() : CCPoint{0.f, 0.f});
             return;
         }
 
         if (!m_player1 || m_player1->m_isDead || m_hasCompletedLevel) {
             m_fields->triggeredOrb = nullptr;
             releaseIfHolding();
-            if (m_fields->debugLabel) updateDebugOverlay(false, false, m_player1 ? m_player1->getPosition() : CCPoint::ZERO);
+            if (m_fields->debugLabel) updateDebugOverlay(false, false, m_player1 ? m_player1->getPosition() : CCPoint{0.f, 0.f});
             return;
         }
 
