@@ -1,6 +1,7 @@
 #include <Geode/Geode.hpp>
 #include <Geode/modify/PlayLayer.hpp>
 #include <Geode/modify/MenuLayer.hpp>
+#include <unordered_set>
 
 using namespace geode::prelude;
 
@@ -33,12 +34,10 @@ public:
         this->setID("autoplayer-floating-btn"_spr);
         this->setTouchEnabled(true);
         this->setTouchMode(kCCTouchesOneByOne);
-        // High touch priority so it captures clicks before game layers
         CCTouchDispatcher::get()->addTargetedDelegate(this, -500, true);
 
         auto winSize = CCDirector::sharedDirector()->getWinSize();
 
-        // Compact pill-shaped button background
         m_bg = CCScale9Sprite::create("GJ_square05.png");
         m_bg->setContentSize({ 54.f, 28.f });
         m_bg->setOpacity(210);
@@ -49,7 +48,6 @@ public:
         m_bg->addChild(m_label);
         m_label->setPosition(m_bg->getContentSize() / 2);
 
-        // Default position: top-left corner below pause/back buttons
         float savedX = Mod::get()->getSavedValue<float>("btn-x", 45.f);
         float savedY = Mod::get()->getSavedValue<float>("btn-y", winSize.height - 65.f);
         this->setPosition({ savedX, savedY });
@@ -61,10 +59,10 @@ public:
     void updateVisualState() {
         bool enabled = Mod::get()->getSettingValue<bool>("enabled");
         if (enabled) {
-            m_bg->setColor({ 60, 220, 110 }); // Neon green when active
+            m_bg->setColor({ 60, 220, 110 });
             m_label->setString("BOT: ON");
         } else {
-            m_bg->setColor({ 50, 50, 60 });   // Dark Eclipse-style slate when off
+            m_bg->setColor({ 50, 50, 60 });
             m_label->setString("BOT: OFF");
         }
         m_label->setScale(0.32f);
@@ -85,7 +83,7 @@ public:
         m_isDragging = false;
         m_touchStartPos = touch->getLocation();
         m_nodeStartPos = this->getPosition();
-        m_bg->setScale(0.92f); // Subtle press feedback
+        m_bg->setScale(0.92f);
         return true;
     }
 
@@ -100,8 +98,6 @@ public:
         if (m_isDragging) {
             auto winSize = CCDirector::sharedDirector()->getWinSize();
             CCPoint newPos = m_nodeStartPos + delta;
-
-            // Clamp inside screen borders
             newPos.x = std::clamp(newPos.x, 30.f, winSize.width - 30.f);
             newPos.y = std::clamp(newPos.y, 20.f, winSize.height - 20.f);
             this->setPosition(newPos);
@@ -114,11 +110,9 @@ public:
         m_bg->setScale(1.0f);
 
         if (m_isDragging) {
-            // Save dragged position so it stays where you put it
             Mod::get()->setSavedValue("btn-x", this->getPositionX());
             Mod::get()->setSavedValue("btn-y", this->getPositionY());
         } else {
-            // Short tap toggles the AutoPlayer on/off
             bool current = Mod::get()->getSettingValue<bool>("enabled");
             Mod::get()->setSettingValue("enabled", !current);
             updateVisualState();
@@ -132,7 +126,6 @@ public:
     }
 };
 
-// Inject the floating button into Geode's persistent OverlayManager once on startup
 class $modify(BotMenuLayer, MenuLayer) {
     bool init() {
         if (!MenuLayer::init()) return false;
@@ -146,12 +139,38 @@ class $modify(BotMenuLayer, MenuLayer) {
 };
 
 // =========================================================
-// 2. AUTOPLAYER BOT LOGIC
+// 2. AUTOPLAYER BOT LOGIC (TIMED SPIKES + ORB CLICKING)
 // =========================================================
 class $modify(AutoBotPlayLayer, PlayLayer) {
     struct Fields {
         bool isHolding = false;
+        int orbClickTimer = 0;
+        std::unordered_set<GameObject*> clickedOrbs;
     };
+
+    bool isJumpOrb(GameObject* obj) {
+        if (obj->m_objectType == GameObjectType::Orb) return true;
+
+        // Fallback ID check for standard 2.2 orbs
+        switch (obj->m_objectID) {
+            case 36:   // Yellow Orb
+            case 84:   // Blue Orb
+            case 141:  // Pink Orb
+            case 1022: // Green Orb
+            case 1330: // Red Orb
+            case 1333: // Black Orb
+            case 1704: // Green Dash Orb
+            case 1751: // Pink Dash Orb
+            case 2903: // Spider Orb
+                return true;
+            default:
+                return false;
+        }
+    }
+
+    bool isDashOrb(int id) {
+        return id == 1704 || id == 1751;
+    }
 
     void postUpdate(float dt) {
         PlayLayer::postUpdate(dt);
@@ -166,78 +185,22 @@ class $modify(AutoBotPlayLayer, PlayLayer) {
             return;
         }
 
-        float lookahead = Mod::get()->getSettingValue<double>("lookahead-distance");
+        // Convert the slider (40..200, default 95) into a tighter time-based reaction lead
+        // Default 95 -> ~0.175s ahead (~54 units at 1x speed, scaling up automatically at 2x/3x/4x)
+        float sliderVal = Mod::get()->getSettingValue<double>("lookahead-distance");
+        float reactionTime = (sliderVal / 95.0f) * 0.175f;
+        float speedMultiplier = m_player1->m_playerSpeed > 0.1f ? m_player1->m_playerSpeed : 1.0f;
+        float spikeLookahead = 311.58f * speedMultiplier * reactionTime;
+
         CCPoint playerPos = m_player1->getPosition();
 
         bool dangerAhead = false;
         bool hazardAbove = false;
         bool hazardBelow = false;
+        GameObject* targetOrb = nullptr;
 
         if (m_objects) {
             for (auto* obj : CCArrayExt<GameObject*>(m_objects)) {
                 if (!obj || obj->m_isDisabled) continue;
 
-                CCPoint objPos = obj->getPosition();
-                float dx = objPos.x - playerPos.x;
-
-                if (dx < -15.0f || dx > lookahead) continue;
-
-                if (obj->m_objectType == GameObjectType::Hazard) {
-                    float dy = objPos.y - playerPos.y;
-
-                    if (std::abs(dy) < 42.0f) {
-                        dangerAhead = true;
-                        if (dy >= 0) hazardAbove = true;
-                        else hazardBelow = true;
-                    }
-                }
-            }
-        }
-
-        handleGamemodeLogic(dangerAhead, hazardAbove, hazardBelow);
-    }
-
-    void handleGamemodeLogic(bool dangerAhead, bool hazardAbove, bool hazardBelow) {
-        if (m_player1->m_isShip || m_player1->m_isDart || m_player1->m_isSwing) {
-            if (hazardBelow && !hazardAbove) {
-                holdButton();
-            } else if (hazardAbove) {
-                releaseIfHolding();
-            } else {
-                if (m_player1->m_yVelocity < -1.5) {
-                    holdButton();
-                } else {
-                    releaseIfHolding();
-                }
-            }
-            return;
-        }
-
-        if (dangerAhead) {
-            if (m_player1->m_isOnGround || m_player1->m_isBird) {
-                holdButton();
-            }
-        } else {
-            releaseIfHolding();
-        }
-    }
-
-    void holdButton() {
-        if (!m_fields->isHolding) {
-            m_player1->pushButton(PlayerButton::Jump);
-            m_fields->isHolding = true;
-        }
-    }
-
-    void releaseIfHolding() {
-        if (m_fields->isHolding) {
-            m_player1->releaseButton(PlayerButton::Jump);
-            m_fields->isHolding = false;
-        }
-    }
-
-    void resetLevel() {
-        releaseIfHolding();
-        PlayLayer::resetLevel();
-    }
-};
+                CCPoint objPos = obj
