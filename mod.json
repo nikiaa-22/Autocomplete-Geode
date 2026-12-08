@@ -1,5 +1,5 @@
 {
-	"geode": "4.0.1",
+	"geode": "v6.1.0",
 	"gd": {
 		"win": "2.2091",
 		"android": "2.2091",
@@ -8,7 +8,7 @@
 	"id": "custom.realtime-autoplayer",
 	"name": "Realtime AutoPlayer",
 	"version": "v1.0.0",
-	"developer": "YourName",
+	"developer": "Nikiaa & Gemini",
 	"description": "Autonomous spike-avoiding bot for Geometry Dash.",
 	"settings": {
 		"enabled": {
