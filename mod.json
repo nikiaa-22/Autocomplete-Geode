@@ -7,9 +7,9 @@
 	},
 	"id": "custom.realtime-autoplayer",
 	"name": "Realtime AutoPlayer",
-	"version": "v1.2.0",
+	"version": "v1.3.0",
 	"developer": "Nikiaa",
-	"description": "Autonomous spike-avoiding bot for Geometry Dash with an optional projected-trajectory preview.",
+	"description": "Geometry Dash autoplayer with optional no-click and simulated-click trajectory forecasts.",
 	"settings": {
 		"enabled": {
 			"name": "Enable Auto-Bot",
@@ -27,13 +27,13 @@
 		},
 		"debug-overlay": {
 			"name": "Debug Overlay",
-			"description": "Shows nearby hazards, orbs, player position, and current hold state.",
+			"description": "Shows player state and the two forecast collision results.",
 			"type": "bool",
 			"default": false
 		},
 		"trajectory-preview": {
 			"name": "Trajectory Preview",
-			"description": "Draws a short estimated player path and lets hazard checks consider its projected position.",
+			"description": "Shows blue no-click and orange simulated-click paths; red X marks a forecast hazard overlap.",
 			"type": "bool",
 			"default": false
 		}

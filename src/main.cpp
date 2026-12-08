@@ -1,6 +1,7 @@
 #include <Geode/Geode.hpp>
 #include <Geode/modify/PlayLayer.hpp>
 #include <Geode/modify/MenuLayer.hpp>
+#include <vector>
 
 using namespace geode::prelude;
 
@@ -120,7 +121,9 @@ class $modify(BotMenuLayer, MenuLayer) {
 };
 
 // =========================================================
-// 2. PREDICTIVE AUTOPLAYER + OPTIONAL TRAJECTORY PREVIEW
+// 2. TWO-CHOICE PREDICTIVE PREVIEW
+// Blue = no click; orange = simulated click. Red X = predicted collision.
+// This is an approximate visual forecast, not an exact GD physics simulator.
 // =========================================================
 class $modify(AutoBotPlayLayer, PlayLayer) {
     struct Fields {
@@ -128,12 +131,14 @@ class $modify(AutoBotPlayLayer, PlayLayer) {
         float previousPlayerX = 0.f;
         float horizontalSpeed = 0.f;
         float nearestHazardX = 0.f;
-        float nearestHazardY = 0.f;
         int hazardsAhead = 0;
         int orbsAhead = 0;
+        bool noClickCollision = false;
+        bool clickCollision = false;
         GameObject* triggeredOrb = nullptr;
         CCLabelBMFont* debugLabel = nullptr;
-        CCDrawNode* trajectoryDraw = nullptr;
+        CCDrawNode* noClickDraw = nullptr;
+        CCDrawNode* clickDraw = nullptr;
     };
 
     bool isOrb(GameObject* obj) {
@@ -157,94 +162,121 @@ class $modify(AutoBotPlayLayer, PlayLayer) {
                 m_fields->debugLabel = label;
             }
         }
-        if (!m_fields->trajectoryDraw) {
-            m_fields->trajectoryDraw = CCDrawNode::create();
-            if (m_fields->trajectoryDraw) this->addChild(m_fields->trajectoryDraw, 9998);
+        if (!m_fields->noClickDraw) {
+            m_fields->noClickDraw = CCDrawNode::create();
+            if (m_fields->noClickDraw) this->addChild(m_fields->noClickDraw, 9997);
+        }
+        if (!m_fields->clickDraw) {
+            m_fields->clickDraw = CCDrawNode::create();
+            if (m_fields->clickDraw) this->addChild(m_fields->clickDraw, 9998);
         }
     }
 
-    void drawPredictedTrajectory(const CCPoint& playerPos, float verticalSpeed) {
-        ensureOverlays();
-        if (!m_fields->trajectoryDraw) return;
-        auto draw = m_fields->trajectoryDraw;
-        draw->clear();
-        bool visible = Mod::get()->getSettingValue<bool>("trajectory-preview");
-        draw->setVisible(visible);
-        if (!visible) return;
-
-        // A short constant-velocity projection for visualization and hazard checks.
-        // It is an estimate, not a full Geometry Dash physics simulation.
-        constexpr int steps = 18;
-        constexpr float stepTime = 0.06f;
+    CCPoint projectedPoint(const CCPoint& start, float vy, float t) {
         constexpr float gravity = -900.f;
-        CCPoint previous = playerPos;
-        for (int i = 1; i <= steps; ++i) {
-            float t = i * stepTime;
-            CCPoint next = {
-                playerPos.x + m_fields->horizontalSpeed * t,
-                playerPos.y + verticalSpeed * t + 0.5f * gravity * t * t
-            };
-            draw->drawSegment(previous, next, 1.5f, {0.1f, 0.9f, 1.f, 0.8f});
-            previous = next;
-        }
+        return {
+            start.x + m_fields->horizontalSpeed * t,
+            start.y + vy * t + 0.5f * gravity * t * t
+        };
     }
 
-    bool hazardOnProjectedPath(GameObject* hazard, const CCPoint& playerPos, float verticalSpeed) {
-        if (!hazard) return false;
-        CCPoint hazardPos = hazard->getPosition();
-        constexpr int steps = 18;
-        constexpr float stepTime = 0.06f;
-        constexpr float gravity = -900.f;
-        for (int i = 1; i <= steps; ++i) {
-            float t = i * stepTime;
-            float projectedX = playerPos.x + m_fields->horizontalSpeed * t;
-            float projectedY = playerPos.y + verticalSpeed * t + 0.5f * gravity * t * t;
-            if (std::abs(projectedX - hazardPos.x) < 24.f && std::abs(projectedY - hazardPos.y) < 42.f) {
+    bool intersectsHazard(const CCPoint& point, const std::vector<CCPoint>& hazards) {
+        for (const auto& hazard : hazards) {
+            if (std::abs(point.x - hazard.x) < 24.f && std::abs(point.y - hazard.y) < 42.f)
                 return true;
-            }
         }
         return false;
     }
 
-    void updateDebug(bool danger, bool orbActive, const CCPoint& playerPos) {
-        ensureOverlays();
+    bool drawScenario(CCDrawNode* draw, const CCPoint& playerPos, float verticalSpeed,
+                      const std::vector<CCPoint>& hazards, const ccColor4F& color) {
+        if (!draw) return false;
+        draw->clear();
+        constexpr int steps = 24;
+        constexpr float stepTime = 0.05f;
+        CCPoint previous = playerPos;
+        bool collision = false;
+        CCPoint collisionPoint = CCPoint::ZERO;
+
+        for (int i = 1; i <= steps; ++i) {
+            CCPoint next = projectedPoint(playerPos, verticalSpeed, i * stepTime);
+            draw->drawSegment(previous, next, 2.f, color);
+            if (!collision && intersectsHazard(next, hazards)) {
+                collision = true;
+                collisionPoint = next;
+            }
+            previous = next;
+        }
+
+        // Show an X where this forecast first overlaps a nearby hazard.
+        if (collision) {
+            constexpr float markSize = 7.f;
+            ccColor4F red{1.f, 0.08f, 0.08f, 1.f};
+            draw->drawSegment({collisionPoint.x - markSize, collisionPoint.y - markSize},
+                              {collisionPoint.x + markSize, collisionPoint.y + markSize}, 3.f, red);
+            draw->drawSegment({collisionPoint.x - markSize, collisionPoint.y + markSize},
+                              {collisionPoint.x + markSize, collisionPoint.y - markSize}, 3.f, red);
+        }
+        return collision;
+    }
+
+    void updateDebug(const CCPoint& playerPos, bool orbActive) {
         if (!m_fields->debugLabel) return;
         bool visible = Mod::get()->getSettingValue<bool>("debug-overlay");
         m_fields->debugLabel->setVisible(visible);
         if (!visible) return;
         std::string text = fmt::format(
-            "BOT {}  HOLD {}\nX {:.1f} Y {:.1f}\nHazards {} nearest dx {:.1f}\nOrbs {}  Forecast {}",
+            "BOT {}  HOLD {}\nX {:.1f} Y {:.1f}\nHazards {} nearest dx {:.1f} | Orbs {}\nBLUE no-click: {}  ORANGE click: {}  RED X = collision",
             Mod::get()->getSettingValue<bool>("enabled") ? "ON" : "OFF",
             m_fields->isHolding ? "YES" : "NO", playerPos.x, playerPos.y,
             m_fields->hazardsAhead, m_fields->nearestHazardX, m_fields->orbsAhead,
-            orbActive ? "ORB" : (danger ? "DANGER" : "CLEAR"));
+            m_fields->noClickCollision ? "DANGER" : "clear",
+            m_fields->clickCollision ? "DANGER" : (orbActive ? "orb" : "clear"));
         m_fields->debugLabel->setString(text.c_str());
+    }
+
+    void clearForecast() {
+        if (m_fields->noClickDraw) {
+            m_fields->noClickDraw->clear();
+            m_fields->noClickDraw->setVisible(false);
+        }
+        if (m_fields->clickDraw) {
+            m_fields->clickDraw->clear();
+            m_fields->clickDraw->setVisible(false);
+        }
+        m_fields->noClickCollision = false;
+        m_fields->clickCollision = false;
     }
 
     void postUpdate(float dt) {
         PlayLayer::postUpdate(dt);
         ensureOverlays();
         if (!m_player1) {
-            if (m_fields->trajectoryDraw) m_fields->trajectoryDraw->setVisible(false);
+            clearForecast();
             releaseIfHolding();
             return;
         }
 
         CCPoint playerPos = m_player1->getPosition();
+        // Refresh from the live player every frame. Clear on death/reset instead of
+        // leaving a projection tied to the previous attempt's coordinates.
+        if (m_player1->m_isDead) {
+            clearForecast();
+            m_fields->previousPlayerX = 0.f;
+            m_fields->horizontalSpeed = 0.f;
+            m_fields->triggeredOrb = nullptr;
+            releaseIfHolding();
+            updateDebug(playerPos, false);
+            return;
+        }
+
         if (dt > 0.f && m_fields->previousPlayerX != 0.f) {
             m_fields->horizontalSpeed = (playerPos.x - m_fields->previousPlayerX) / dt;
         }
         m_fields->previousPlayerX = playerPos.x;
-        drawPredictedTrajectory(playerPos, m_player1->m_yVelocity);
-
-        if (!Mod::get()->getSettingValue<bool>("enabled") || m_player1->m_isDead || m_hasCompletedLevel) {
-            m_fields->triggeredOrb = nullptr;
-            releaseIfHolding();
-            updateDebug(false, false, playerPos);
-            return;
-        }
 
         float lookahead = Mod::get()->getSettingValue<float>("lookahead-distance");
+        std::vector<CCPoint> forecastHazards;
         bool dangerAhead = false;
         bool hazardAbove = false;
         bool hazardBelow = false;
@@ -253,7 +285,6 @@ class $modify(AutoBotPlayLayer, PlayLayer) {
         m_fields->hazardsAhead = 0;
         m_fields->orbsAhead = 0;
         m_fields->nearestHazardX = lookahead;
-        m_fields->nearestHazardY = 0.f;
 
         if (m_objects) {
             for (auto* obj : CCArrayExt<GameObject*>(m_objects)) {
@@ -261,17 +292,11 @@ class $modify(AutoBotPlayLayer, PlayLayer) {
                 CCPoint objPos = obj->getPosition();
                 float dx = objPos.x - playerPos.x;
                 if (obj->m_objectType == GameObjectType::Hazard && dx >= -15.f && dx <= lookahead) {
-                    float dy = objPos.y - playerPos.y;
                     ++m_fields->hazardsAhead;
+                    forecastHazards.push_back(objPos);
                     m_fields->nearestHazardX = std::min(m_fields->nearestHazardX, dx);
+                    float dy = objPos.y - playerPos.y;
                     if (std::abs(dy) < 42.f) {
-                        dangerAhead = true;
-                        m_fields->nearestHazardX = dx;
-                        m_fields->nearestHazardY = dy;
-                        if (dy >= 0.f) hazardAbove = true;
-                        else hazardBelow = true;
-                    }
-                    if (hazardOnProjectedPath(obj, playerPos, m_player1->m_yVelocity)) {
                         dangerAhead = true;
                         if (dy >= 0.f) hazardAbove = true;
                         else hazardBelow = true;
@@ -284,18 +309,46 @@ class $modify(AutoBotPlayLayer, PlayLayer) {
             }
         }
 
+        bool previewEnabled = Mod::get()->getSettingValue<bool>("trajectory-preview");
+        bool botEnabled = Mod::get()->getSettingValue<bool>("enabled");
+        if (previewEnabled) {
+            if (m_fields->noClickDraw) m_fields->noClickDraw->setVisible(true);
+            if (m_fields->clickDraw) m_fields->clickDraw->setVisible(true);
+            float noClickVy = m_player1->m_yVelocity;
+            // Approximate a fresh grounded jump for comparison. Air/vehicle modes use
+            // current vertical velocity; their controls are not a full physics model.
+            float clickVy = noClickVy;
+            if (m_player1->m_isOnGround || m_player1->m_isBird) clickVy += 600.f;
+            m_fields->noClickCollision = drawScenario(m_fields->noClickDraw, playerPos, noClickVy,
+                                                       forecastHazards, {0.15f, 0.65f, 1.f, 0.9f});
+            m_fields->clickCollision = drawScenario(m_fields->clickDraw, playerPos, clickVy,
+                                                     forecastHazards, {1.f, 0.55f, 0.12f, 0.9f});
+        } else {
+            clearForecast();
+        }
+
+        if (!botEnabled || m_hasCompletedLevel) {
+            m_fields->triggeredOrb = nullptr;
+            releaseIfHolding();
+            updateDebug(playerPos, false);
+            return;
+        }
+
         if (orbToHit) {
             if (m_fields->triggeredOrb != orbToHit) {
                 releaseIfHolding();
                 m_fields->triggeredOrb = orbToHit;
                 holdButton();
             }
-            updateDebug(dangerAhead, true, playerPos);
+            updateDebug(playerPos, true);
             return;
         }
         m_fields->triggeredOrb = nullptr;
+
+        // The two forecasts remain diagnostic; existing mode-specific logic decides
+        // actual input because approximate paths cannot safely replace game physics.
         handleGamemodeLogic(dangerAhead, hazardAbove, hazardBelow);
-        updateDebug(dangerAhead, false, playerPos);
+        updateDebug(playerPos, false);
     }
 
     void handleGamemodeLogic(bool dangerAhead, bool hazardAbove, bool hazardBelow) {
@@ -329,7 +382,7 @@ class $modify(AutoBotPlayLayer, PlayLayer) {
         m_fields->triggeredOrb = nullptr;
         m_fields->previousPlayerX = 0.f;
         m_fields->horizontalSpeed = 0.f;
-        if (m_fields->trajectoryDraw) m_fields->trajectoryDraw->clear();
+        clearForecast();
         releaseIfHolding();
         PlayLayer::resetLevel();
     }
