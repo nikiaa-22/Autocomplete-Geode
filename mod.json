@@ -7,9 +7,9 @@
 	},
 	"id": "custom.realtime-autoplayer",
 	"name": "Realtime AutoPlayer",
-	"version": "v1.4.0",
+	"version": "v2.0.0",
 	"developer": "Nikiaa",
-	"description": "Geometry Dash autoplayer: dual-path (click / no-click) physics simulation, hazard X markers, attempt-by-attempt learning.",
+	"description": "Geometry Dash autoplayer v2: all gamemodes, orbs/pads/dash, coin routing, moving hazards, learning and per-level input cache.",
 	"settings": {
 		"enabled": {
 			"name": "Enable Auto-Bot",
@@ -44,6 +44,48 @@
 			"default": 72,
 			"min": 30,
 			"max": 150
+		},
+		"start-guard-ticks": {
+			"name": "Start Guard (ticks)",
+			"description": "Suppress inputs for this many ticks after every start unless death is imminent.",
+			"type": "int",
+			"default": 12,
+			"min": 0,
+			"max": 60
+		},
+		"coin-routing": {
+			"name": "Coin Routing",
+			"description": "Plot safe paths to uncollected coins using jumps, orbs and pads.",
+			"type": "bool",
+			"default": true
+		},
+		"use-level-cache": {
+			"name": "Per-Level Input Cache",
+			"description": "Replay validated inputs for this level instead of recalculating.",
+			"type": "bool",
+			"default": true
+		},
+		"learning": {
+			"name": "Post-Death Learning",
+			"description": "Penalise the actions and spam cadences that killed the bot.",
+			"type": "bool",
+			"default": true
+		},
+		"long-horizon": {
+			"name": "Long Lookahead (frames)",
+			"description": "Horizon of the 5th/6th long-range trajectories.",
+			"type": "int",
+			"default": 180,
+			"min": 60,
+			"max": 300
+		},
+		"close-overhead": {
+			"name": "Cube Overhead Clearance",
+			"description": "Cube will not jump if an object is this close above it.",
+			"type": "float",
+			"default": 24.0,
+			"min": 8.0,
+			"max": 60.0
 		}
 	}
 }
