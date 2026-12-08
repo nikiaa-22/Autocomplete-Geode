@@ -1,7 +1,6 @@
 #include <Geode/Geode.hpp>
 #include <Geode/modify/PlayLayer.hpp>
 #include <Geode/modify/MenuLayer.hpp>
-#include <unordered_set>
 
 using namespace geode::prelude;
 
@@ -139,38 +138,12 @@ class $modify(BotMenuLayer, MenuLayer) {
 };
 
 // =========================================================
-// 2. AUTOPLAYER BOT LOGIC (TIMED SPIKES + ORB CLICKING)
+// 2. AUTOPLAYER BOT LOGIC
 // =========================================================
 class $modify(AutoBotPlayLayer, PlayLayer) {
     struct Fields {
         bool isHolding = false;
-        int orbClickTimer = 0;
-        std::unordered_set<GameObject*> clickedOrbs;
     };
-
-    bool isJumpOrb(GameObject* obj) {
-        if (obj->m_objectType == GameObjectType::Orb) return true;
-
-        // Fallback ID check for standard 2.2 orbs
-        switch (obj->m_objectID) {
-            case 36:   // Yellow Orb
-            case 84:   // Blue Orb
-            case 141:  // Pink Orb
-            case 1022: // Green Orb
-            case 1330: // Red Orb
-            case 1333: // Black Orb
-            case 1704: // Green Dash Orb
-            case 1751: // Pink Dash Orb
-            case 2903: // Spider Orb
-                return true;
-            default:
-                return false;
-        }
-    }
-
-    bool isDashOrb(int id) {
-        return id == 1704 || id == 1751;
-    }
 
     void postUpdate(float dt) {
         PlayLayer::postUpdate(dt);
@@ -185,22 +158,78 @@ class $modify(AutoBotPlayLayer, PlayLayer) {
             return;
         }
 
-        // Convert the slider (40..200, default 95) into a tighter time-based reaction lead
-        // Default 95 -> ~0.175s ahead (~54 units at 1x speed, scaling up automatically at 2x/3x/4x)
-        float sliderVal = Mod::get()->getSettingValue<double>("lookahead-distance");
-        float reactionTime = (sliderVal / 95.0f) * 0.175f;
-        float speedMultiplier = m_player1->m_playerSpeed > 0.1f ? m_player1->m_playerSpeed : 1.0f;
-        float spikeLookahead = 311.58f * speedMultiplier * reactionTime;
-
+        float lookahead = Mod::get()->getSettingValue<double>("lookahead-distance");
         CCPoint playerPos = m_player1->getPosition();
 
         bool dangerAhead = false;
         bool hazardAbove = false;
         bool hazardBelow = false;
-        GameObject* targetOrb = nullptr;
 
         if (m_objects) {
             for (auto* obj : CCArrayExt<GameObject*>(m_objects)) {
                 if (!obj || obj->m_isDisabled) continue;
 
-                CCPoint objPos = obj
+                CCPoint objPos = obj->getPosition();
+                float dx = objPos.x - playerPos.x;
+
+                if (dx < -15.0f || dx > lookahead) continue;
+
+                if (obj->m_objectType == GameObjectType::Hazard) {
+                    float dy = objPos.y - playerPos.y;
+
+                    if (std::abs(dy) < 42.0f) {
+                        dangerAhead = true;
+                        if (dy >= 0) hazardAbove = true;
+                        else hazardBelow = true;
+                    }
+                }
+            }
+        }
+
+        handleGamemodeLogic(dangerAhead, hazardAbove, hazardBelow);
+    }
+
+    void handleGamemodeLogic(bool dangerAhead, bool hazardAbove, bool hazardBelow) {
+        if (m_player1->m_isShip || m_player1->m_isDart || m_player1->m_isSwing) {
+            if (hazardBelow && !hazardAbove) {
+                holdButton();
+            } else if (hazardAbove) {
+                releaseIfHolding();
+            } else {
+                if (m_player1->m_yVelocity < -1.5) {
+                    holdButton();
+                } else {
+                    releaseIfHolding();
+                }
+            }
+            return;
+        }
+
+        if (dangerAhead) {
+            if (m_player1->m_isOnGround || m_player1->m_isBird) {
+                holdButton();
+            }
+        } else {
+            releaseIfHolding();
+        }
+    }
+
+    void holdButton() {
+        if (!m_fields->isHolding) {
+            m_player1->pushButton(PlayerButton::Jump);
+            m_fields->isHolding = true;
+        }
+    }
+
+    void releaseIfHolding() {
+        if (m_fields->isHolding) {
+            m_player1->releaseButton(PlayerButton::Jump);
+            m_fields->isHolding = false;
+        }
+    }
+
+    void resetLevel() {
+        releaseIfHolding();
+        PlayLayer::resetLevel();
+    }
+};
