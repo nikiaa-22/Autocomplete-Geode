@@ -7,7 +7,7 @@
 	},
 	"id": "custom.realtime-autoplayer",
 	"name": "Realtime AutoPlayer",
-	"version": "v1.0.0",
+	"version": "v1.1.0",
 	"developer": "Nikiaa",
 	"description": "Autonomous spike-avoiding bot for Geometry Dash.",
 	"settings": {
@@ -19,11 +19,17 @@
 		},
 		"lookahead-distance": {
 			"name": "Lookahead Distance",
-			"description": "How far ahead (in GD units) the bot scans for spikes.",
+			"description": "How far ahead (in GD units) the bot scans for hazards.",
 			"type": "float",
 			"default": 95.0,
 			"min": 40.0,
 			"max": 200.0
+		},
+		"debug-overlay": {
+			"name": "Debug Overlay",
+			"description": "Shows nearby hazards, orbs, player position, and current hold state.",
+			"type": "bool",
+			"default": false
 		}
 	}
 }

@@ -143,44 +143,92 @@ class $modify(BotMenuLayer, MenuLayer) {
 class $modify(AutoBotPlayLayer, PlayLayer) {
     struct Fields {
         bool isHolding = false;
+        bool debugVisible = false;
+        float lastPlayerX = 0.f;
+        float nearestHazardX = 0.f;
+        float nearestHazardY = 0.f;
+        int hazardsAhead = 0;
+        int orbsAhead = 0;
         GameObject* triggeredOrb = nullptr;
+        CCLabelBMFont* debugLabel = nullptr;
     };
 
-    // Geometry Dash orb object IDs (yellow, blue, pink, green, black,
-    // dash, red, and spider orbs). Orbs are interactive objects, not hazards.
     bool isOrb(GameObject* obj) {
         if (!obj) return false;
         switch (obj->m_objectID) {
-            case 36:   // yellow
-            case 84:   // blue
-            case 141:  // pink
-            case 1022: // green
-            case 1333: // black
-            case 1704: // dash
-            case 1751: // red
-            case 1816: // spider
+            case 36:
+            case 84:
+            case 141:
+            case 1022:
+            case 1333:
+            case 1704:
+            case 1751:
+            case 1816:
                 return true;
             default:
                 return false;
         }
     }
 
+    void ensureDebugOverlay() {
+        if (m_fields->debugLabel) return;
+
+        auto label = CCLabelBMFont::create("BOT: OFF", "chatFont.fnt");
+        if (!label) return;
+
+        label->setScale(0.42f);
+        label->setAnchorPoint({ 0.f, 1.f });
+        label->setPosition({ 8.f, CCDirector::sharedDirector()->getWinSize().height - 8.f });
+        label->setTag(987654);
+        this->addChild(label, 9999);
+        m_fields->debugLabel = label;
+        m_fields->debugVisible = Mod::get()->getSettingValue<bool>("debug-overlay");
+        label->setVisible(m_fields->debugVisible);
+    }
+
+    void updateDebugOverlay(bool dangerAhead, bool orbActive, const CCPoint& playerPos) {
+        ensureDebugOverlay();
+        if (!m_fields->debugLabel) return;
+
+        bool enabled = Mod::get()->getSettingValue<bool>("enabled");
+        bool settingVisible = Mod::get()->getSettingValue<bool>("debug-overlay");
+        m_fields->debugLabel->setVisible(settingVisible);
+
+        std::string text = fmt::format(
+            "BOT {}  HOLD {}\nPlayer X {:.1f} Y {:.1f}\nHazards ahead: {}  nearest dx: {:.1f}\nOrbs ahead: {}  Orb action: {}",
+            enabled ? "ON" : "OFF",
+            m_fields->isHolding ? "YES" : "NO",
+            playerPos.x,
+            playerPos.y,
+            m_fields->hazardsAhead,
+            m_fields->nearestHazardX,
+            m_fields->orbsAhead,
+            orbActive ? "ACTIVE" : (dangerAhead ? "HAZARD" : "NONE")
+        );
+        m_fields->debugLabel->setString(text.c_str());
+    }
+
     void postUpdate(float dt) {
         PlayLayer::postUpdate(dt);
+
+        bool debugVisible = Mod::get()->getSettingValue<bool>("debug-overlay");
+        if (debugVisible) ensureDebugOverlay();
 
         if (!Mod::get()->getSettingValue<bool>("enabled")) {
             m_fields->triggeredOrb = nullptr;
             releaseIfHolding();
+            if (m_fields->debugLabel) updateDebugOverlay(false, false, m_player1 ? m_player1->getPosition() : CCPoint::ZERO);
             return;
         }
 
         if (!m_player1 || m_player1->m_isDead || m_hasCompletedLevel) {
             m_fields->triggeredOrb = nullptr;
             releaseIfHolding();
+            if (m_fields->debugLabel) updateDebugOverlay(false, false, m_player1 ? m_player1->getPosition() : CCPoint::ZERO);
             return;
         }
 
-        float lookahead = Mod::get()->getSettingValue<double>("lookahead-distance");
+        float lookahead = Mod::get()->getSettingValue<float>("lookahead-distance");
         CCPoint playerPos = m_player1->getPosition();
 
         bool dangerAhead = false;
@@ -188,6 +236,10 @@ class $modify(AutoBotPlayLayer, PlayLayer) {
         bool hazardBelow = false;
         GameObject* orbToHit = nullptr;
         float nearestOrbX = std::numeric_limits<float>::max();
+
+        m_fields->hazardsAhead = 0;
+        m_fields->orbsAhead = 0;
+        m_fields->nearestHazardX = lookahead;
 
         if (m_objects) {
             for (auto* obj : CCArrayExt<GameObject*>(m_objects)) {
@@ -198,36 +250,42 @@ class $modify(AutoBotPlayLayer, PlayLayer) {
 
                 if (obj->m_objectType == GameObjectType::Hazard && dx >= -15.0f && dx <= lookahead) {
                     float dy = objPos.y - playerPos.y;
+                    m_fields->hazardsAhead++;
+                    m_fields->nearestHazardX = std::min(m_fields->nearestHazardX, dx);
+
                     if (std::abs(dy) < 42.0f) {
                         dangerAhead = true;
+                        m_fields->nearestHazardX = dx;
+                        m_fields->nearestHazardY = dy;
                         if (dy >= 0) hazardAbove = true;
                         else hazardBelow = true;
                     }
                 }
 
-                // Trigger only when the player is close enough to activate the orb.
-                // The vertical check prevents pressing for orbs on a different route.
                 if (isOrb(obj) && dx >= -12.0f && dx <= 36.0f &&
-                    std::abs(objPos.y - playerPos.y) <= 55.0f && dx < nearestOrbX) {
-                    nearestOrbX = dx;
-                    orbToHit = obj;
+                    std::abs(objPos.y - playerPos.y) <= 55.0f) {
+                    m_fields->orbsAhead++;
+                    if (dx < nearestOrbX) {
+                        nearestOrbX = dx;
+                        orbToHit = obj;
+                    }
                 }
             }
         }
 
-        // Make a fresh press on entering each orb's activation window. This matters
-        // when obstacle handling had already been holding Jump before reaching it.
         if (orbToHit) {
             if (m_fields->triggeredOrb != orbToHit) {
                 releaseIfHolding();
                 m_fields->triggeredOrb = orbToHit;
                 holdButton();
             }
+            updateDebugOverlay(dangerAhead, true, playerPos);
             return;
         }
         m_fields->triggeredOrb = nullptr;
 
         handleGamemodeLogic(dangerAhead, hazardAbove, hazardBelow);
+        updateDebugOverlay(dangerAhead, false, playerPos);
     }
 
     void handleGamemodeLogic(bool dangerAhead, bool hazardAbove, bool hazardBelow) {
@@ -237,11 +295,8 @@ class $modify(AutoBotPlayLayer, PlayLayer) {
             } else if (hazardAbove) {
                 releaseIfHolding();
             } else {
-                if (m_player1->m_yVelocity < -1.5) {
-                    holdButton();
-                } else {
-                    releaseIfHolding();
-                }
+                if (m_player1->m_yVelocity < -1.5) holdButton();
+                else releaseIfHolding();
             }
             return;
         }
