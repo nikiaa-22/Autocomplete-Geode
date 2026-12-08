@@ -7,9 +7,9 @@
 	},
 	"id": "custom.realtime-autoplayer",
 	"name": "Realtime AutoPlayer",
-	"version": "v1.3.0",
+	"version": "v1.4.0",
 	"developer": "Nikiaa",
-	"description": "Geometry Dash autoplayer with optional no-click and simulated-click trajectory forecasts.",
+	"description": "Geometry Dash autoplayer: dual-path (click / no-click) physics simulation, hazard X markers, attempt-by-attempt learning.",
 	"settings": {
 		"enabled": {
 			"name": "Enable Auto-Bot",
@@ -19,9 +19,9 @@
 		},
 		"lookahead-distance": {
 			"name": "Lookahead Distance",
-			"description": "How far ahead (in GD units) the bot scans for hazards.",
+			"description": "How far ahead (in GD units) the bot scans for hazards when planning a jump.",
 			"type": "float",
-			"default": 95.0,
+			"default": 130.0,
 			"min": 40.0,
 			"max": 200.0
 		},
@@ -36,6 +36,14 @@
 			"description": "Shows blue no-click and orange simulated-click paths; red X marks a forecast hazard overlap.",
 			"type": "bool",
 			"default": false
+		},
+		"horizon": {
+			"name": "Forecast Length",
+			"description": "How many frames ahead each trajectory is simulated.",
+			"type": "int",
+			"default": 72,
+			"min": 30,
+			"max": 150
 		}
 	}
 }
