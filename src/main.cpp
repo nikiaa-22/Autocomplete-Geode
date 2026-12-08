@@ -188,10 +188,12 @@ class $modify(AutoBotPlayLayer, PlayLayer) {
 
     Forecast drawScenario(CCDrawNode* draw, const CCPoint& start, float initialVy,
                           bool simulateClick, bool grounded,
-                          const std::vector<CCPoint>& hazards, const ccColor4F& color) {
+                          const std::vector<CCPoint>& hazards, const ccColor4F& color,
+                          bool visible) {
         Forecast result;
         if (!draw) return result;
         draw->clear();
+        draw->setVisible(visible);
 
         constexpr int steps = 30;
         constexpr float stepTime = 0.04f;
@@ -208,7 +210,7 @@ class $modify(AutoBotPlayLayer, PlayLayer) {
             if (grounded && simulateClick) y = std::max(start.y, y);
 
             CCPoint next{start.x + m_fields->horizontalSpeed * t, y};
-            draw->drawSegment(previous, next, 2.f, color);
+            if (visible) draw->drawSegment(previous, next, 2.f, color);
             if (!result.collision && pointHitsHazard(next, hazards)) {
                 result.collision = true;
                 result.collisionTime = t;
@@ -217,7 +219,7 @@ class $modify(AutoBotPlayLayer, PlayLayer) {
             previous = next;
         }
 
-        if (result.collision) {
+        if (visible && result.collision) {
             constexpr float markSize = 7.f;
             const CCPoint& mark = result.collisionPoint;
             ccColor4F red{1.f, 0.05f, 0.05f, 1.f};
@@ -326,17 +328,17 @@ class $modify(AutoBotPlayLayer, PlayLayer) {
 
         bool preview = Mod::get()->getSettingValue<bool>("trajectory-preview");
         bool enabled = Mod::get()->getSettingValue<bool>("enabled");
-        if (preview && m_fields->noClickDraw && m_fields->clickDraw) {
-            m_fields->noClickDraw->setVisible(true);
-            m_fields->clickDraw->setVisible(true);
+        bool vehicle = m_player1->m_isShip || m_player1->m_isDart || m_player1->m_isSwing;
+
+        if (!vehicle && m_fields->noClickDraw && m_fields->clickDraw) {
             bool grounded = m_player1->m_isOnGround || m_player1->m_isBird;
             float vy = m_player1->m_yVelocity;
             m_fields->noClickResult = drawScenario(
                 m_fields->noClickDraw, playerPos, vy, false, grounded, hazards,
-                {0.15f, 0.65f, 1.f, 0.95f});
+                {0.15f, 0.65f, 1.f, 0.95f}, preview);
             m_fields->clickResult = drawScenario(
                 m_fields->clickDraw, playerPos, vy, true, grounded, hazards,
-                {1.f, 0.55f, 0.12f, 0.95f});
+                {1.f, 0.55f, 0.12f, 0.95f}, preview);
         } else {
             clearForecast();
         }
@@ -359,23 +361,27 @@ class $modify(AutoBotPlayLayer, PlayLayer) {
         }
         m_fields->triggeredOrb = nullptr;
 
-        bool vehicle = m_player1->m_isShip || m_player1->m_isDart || m_player1->m_isSwing;
         const char* decision = "mode logic";
-        if (preview && !vehicle) {
+        if (!vehicle) {
             bool noClickSafe = !m_fields->noClickResult.collision;
             bool clickSafe = !m_fields->clickResult.collision;
             bool chooseClick = false;
-            if (noClickSafe) {
-                decision = clickSafe ? "no-click (both clear)" : "no-click (clear)";
+
+            if (noClickSafe && clickSafe) {
+                chooseClick = false;
+                decision = "no-click (both safe)";
+            } else if (noClickSafe) {
+                chooseClick = false;
+                decision = "no-click (safe)";
             } else if (clickSafe) {
                 chooseClick = true;
-                decision = "click (clear)";
+                decision = "click (safe)";
             } else {
-                // Neither candidate is safe in this approximate forecast. Choose the
-                // candidate with the later predicted overlap, but report uncertainty.
+                // Neither candidate avoids death in this estimate; pick whichever lasts longer.
                 chooseClick = m_fields->clickResult.collisionTime > m_fields->noClickResult.collisionTime;
-                decision = chooseClick ? "click (uncertain)" : "no-click (uncertain)";
+                decision = chooseClick ? "click (both hit, later)" : "no-click (both hit, later)";
             }
+
             if (chooseClick) holdButton();
             else releaseIfHolding();
         } else {
