@@ -196,7 +196,7 @@ class $modify(AutoBotPlayLayer, PlayLayer) {
         constexpr float stepTime = 0.05f;
         CCPoint previous = playerPos;
         bool collision = false;
-        CCPoint collisionPoint = CCPoint::ZERO;
+        CCPoint collisionPoint = CCPoint(0.f, 0.f);
 
         for (int i = 1; i <= steps; ++i) {
             CCPoint next = projectedPoint(playerPos, verticalSpeed, i * stepTime);
