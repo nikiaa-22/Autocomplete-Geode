@@ -126,7 +126,7 @@ class $modify(AutoBotPlayLayer, PlayLayer) {
     struct Forecast {
         bool collision = false;
         float collisionTime = 0.f;
-        CCPoint collisionPoint = CCPoint::ZERO;
+        CCPoint collisionPoint = CCPoint(0, 0);
     };
 
     struct Fields {
