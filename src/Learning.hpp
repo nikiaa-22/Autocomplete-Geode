@@ -62,26 +62,75 @@ inline void recordHist(float x, float y, bool act, int mode, int pat) {
     if ((int)g_hist.size() > cfg::HIST_LEN) g_hist.erase(g_hist.begin());
 }
 
-// Log what caused the death and make the same (spot, action) combos and spam
-// cadences less attractive on later attempts.
-inline void learnFromDeath(int mode) {
+inline std::string g_lastDeath = "none";
+
+// Attribute the death to the action edges that preceded it (last press, last let-go) and to
+// the inputs of the final frames, so the planner moves that press / release / cadence.
+inline void learnFromDeath(int mode, float deathX) {
     ++g_deathCount;
     int n = (int)g_hist.size();
-    for (int i = 0; i < n; ++i) {
-        const Hist& h = g_hist[n - 1 - i];                // i = age in frames
+    int pressIdx = -1, releaseIdx = -1;
+    for (int i = n - 1; i >= 1; --i) {
+        if (g_hist[i].mode != mode) break;
+        if (pressIdx < 0 && g_hist[i].act && !g_hist[i - 1].act) pressIdx = i;
+        if (releaseIdx < 0 && !g_hist[i].act && g_hist[i - 1].act && (n - 1 - i) < 30) releaseIdx = i;
+        if (pressIdx >= 0 && releaseIdx >= 0) break;
+    }
+    auto add = [&](const Hist& h, bool act, float w) {
+        float& p = g_pen[penKey(h.mode, (int)std::floor(h.x / 9.f), (int)std::floor(h.y / 12.f), act)];
+        p = std::min(30.f, p + w * g_penGain);
+    };
+    std::string what = "no recent input";
+    if (pressIdx >= 0) { add(g_hist[(size_t)pressIdx], true, 8.f); what = "press @" + std::to_string((int)g_hist[(size_t)pressIdx].x); }
+    if (releaseIdx >= 0) {
+        add(g_hist[(size_t)releaseIdx], false, 5.f);
+        what += " let-go @" + std::to_string((int)g_hist[(size_t)releaseIdx].x);
+    }
+    for (int i = 0; i < std::min(n, 24); ++i) {                    // i = age in frames
+        const Hist& h = g_hist[(size_t)(n - 1 - i)];
         if (h.mode != mode) continue;
-        float w = 3.f * std::exp(-(float)i / 10.f);
-        float& p = g_pen[penKey(h.mode, (int)std::floor(h.x / 9.f), (int)std::floor(h.y / 12.f), h.act)];
-        p = std::min(25.f, p + w);
-        if (h.pat > 0 && i < 12) {                        // pat = 1 + (h<<8 | r<<4 | phase)
+        add(h, h.act, 2.f * std::exp(-(float)i / 12.f));          // also penalises WAITING here when we never pressed
+        if (h.pat > 0) {                                          // pat = 1 + (h<<8 | r<<4 | phase)
             int code = h.pat - 1;
             float& q = g_patPen[patKey(h.mode, (int)std::floor(h.x / 60.f), (code >> 8) & 15, (code >> 4) & 15, code & 15)];
-            q = std::min(30.f, q + 2.5f);
+            q = std::min(30.f, q + 1.5f);
         }
     }
+    g_lastDeath = "x" + std::to_string((int)deathX) + " " + what;
     g_hist.clear();
 }
-inline void clearLearning() { g_pen.clear(); g_patPen.clear(); g_hist.clear(); g_deathCount = 0; }
+
+// Old mistakes fade a little every attempt so one bad estimate cannot block a spot forever.
+inline void decayPenalties(float k) {
+    for (auto it = g_pen.begin(); it != g_pen.end();) { it->second *= k; if (it->second < 0.2f) it = g_pen.erase(it); else ++it; }
+    for (auto it = g_patPen.begin(); it != g_patPen.end();) { it->second *= k; if (it->second < 0.2f) it = g_patPen.erase(it); else ++it; }
+}
+inline void clearLearning() { g_pen.clear(); g_patPen.clear(); g_hist.clear(); g_deathCount = 0; g_lastDeath = "none"; }
+
+// ---------------------------------------------------------------- auto-train
+struct Train {
+    bool active = false;
+    int attempts = 0;
+    int maxAttempts = 200;
+    float bestX = 0.f;
+    int sinceBest = 0;
+    int boost = 0;            // 0..3: longer horizon, wider beam, stronger learning
+    bool finished = false;
+};
+inline Train g_train;
+inline void trainReset() { g_train = Train{}; g_beamW = cfg::BEAM_W; g_penGain = 1.f; }
+inline void trainBoostApply() {
+    g_beamW = cfg::BEAM_W + (size_t)(20 * g_train.boost);
+    g_penGain = 1.f + 0.5f * (float)g_train.boost;
+}
+// Called on every death while training.
+inline void trainOnDeath(float x) {
+    ++g_train.attempts;
+    if (x > g_train.bestX + 10.f) { g_train.bestX = x; g_train.sinceBest = 0; g_train.boost = std::max(0, g_train.boost - 1); }
+    else if (++g_train.sinceBest >= 4) { g_train.sinceBest = 0; g_train.boost = std::min(3, g_train.boost + 1); }
+    trainBoostApply();
+    if (g_train.attempts >= g_train.maxAttempts) { g_train.active = false; g_train.finished = true; }
+}
 
 // ---------------------------------------------------------------- per-level cache
 struct Change { float x; float y; uint8_t act; uint8_t mode; };
