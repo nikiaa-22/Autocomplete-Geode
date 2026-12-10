@@ -157,17 +157,27 @@ namespace {
         return true;
     }
 
-    // 4th trajectory: run with no input until an orb can be touched, then press it and continue.
+    // Orb-touch trajectory: run with no input until an orb can be touched, then click it (and
+    // keep holding if it is a dash) and carry on for the whole horizon.
     bool orbForkPath(S s, int H, std::vector<CCPoint>& pts) {
         pts.push_back({s.x, s.y});
         bool forked = false;
         for (int f = 0; f < H; ++f) {
             bool press = false;
-            if (!forked && !s.ground && orbCand(s)) { press = true; forked = true; }
+            if (s.dash) press = dashDecide(s, H).hold;
+            else if (!forked && orbCand(s)) { press = true; forked = true; }
             if (!stepGen(s, press)) return true;
             pts.push_back({s.x, s.y});
         }
         return false;
+    }
+
+    // A trajectory that flattens into a straight horizontal line (no arc at all).
+    bool isFlat(const std::vector<CCPoint>& v) {
+        if (v.size() < 12) return false;
+        float lo = 1e9f, hi = -1e9f;
+        for (auto& p : v) { lo = std::min(lo, p.y); hi = std::max(hi, p.y); }
+        return hi - lo < 3.f;
     }
 
     std::string levelKey(GJGameLevel* l) {
@@ -184,6 +194,21 @@ namespace {
         g_tun.learning = m->getSettingValue<bool>("learning");
         g_tun.longHorizon = (int)m->getSettingValue<int64_t>("long-horizon");
         g_tun.closeOverhead = (float)m->getSettingValue<double>("close-overhead");
+        g_tun.orbThinking = m->getSettingValue<bool>("orb-thinking");
+        g_tun.pathWindows = (int)m->getSettingValue<int64_t>("path-windows");
+        g_tun.showAll = m->getSettingValue<bool>("show-all-trajectories");
+        g_tun.replanEvery = (int)m->getSettingValue<int64_t>("fly-replan-every");
+    }
+
+    int modeOf(PlayerObject* p) {
+        if (p->m_isShip) return M_SHIP;
+        if (p->m_isBird) return M_UFO;
+        if (p->m_isBall) return M_BALL;
+        if (p->m_isDart) return M_WAVE;
+        if (p->m_isRobot) return M_ROBOT;
+        if (p->m_isSpider) return M_SPIDER;
+        if (p->m_isSwing) return M_SWING;
+        return M_CUBE;
     }
 }
 
@@ -203,12 +228,13 @@ class $modify(AutoBotPlayLayer, PlayLayer) {
         int holdTicks = 0;
         float lastX = -1e9f;
         int ticks = 0;                 // ticks since the (re)start, for the start guard
+        int deadTicks = 0;
 
         // frame-to-frame tracking
         bool havePrev = false, havePrevD = false, prevGrounded = false, prevHoldDec = false, prevEdge = false;
         int prevMode = -1, prevG = 1;
         float prevX = 0.f, prevY = 0.f, prevD = 0.f;
-        int lastDySign = 0, stuckFrames = 0, holdAge = 0;
+        int lastDySign = 0, stuckFrames = 0, holdAge = 0, stableFrames = 0, flatFixes = 0;
         int dir = 1;
 
         // orbs / dash
@@ -218,10 +244,20 @@ class $modify(AutoBotPlayLayer, PlayLayer) {
         float dashAng = 0.f;
 
         int curPat = 0;
+        std::vector<uint8_t> planActs;           // flying: the chosen trajectory, reused between re-plans
+        size_t planIdx = 0;
+        int planAge = 0;
+
+        // trajectories (cached: the long chains are only re-planned every few ticks)
+        std::vector<CCPoint> chainA, chainB;
+        bool chainADies = false, chainBDies = false;
+        std::vector<Traj> trajs;
+        const char* pick = "-";
 
         // debug
         std::string source = "-";
         std::string info;
+        std::string orbThought;
         int planDepth = 0;
         bool planDies = false;
         bool tunnelTight = false;
@@ -231,7 +267,7 @@ class $modify(AutoBotPlayLayer, PlayLayer) {
     // ------------------------------------------------------------ setup / health
     void setupHasCompleted() {
         PlayLayer::setupHasCompleted();
-        m_fields->worldReady = false;      // built (and verified) by ensureReady()
+        m_fields->worldReady = false;
         ensureReady();
     }
 
@@ -240,7 +276,7 @@ class $modify(AutoBotPlayLayer, PlayLayer) {
         if (!f->debugLabel || !f->debugLabel->getParent()) {
             auto label = CCLabelBMFont::create("BOT", "chatFont.fnt");
             if (label) {
-                label->setScale(0.4f);
+                label->setScale(0.38f);
                 label->setAnchorPoint({0.f, 1.f});
                 label->setPosition({8.f, CCDirector::sharedDirector()->getWinSize().height - 8.f});
                 addChild(label, 9999);
@@ -253,8 +289,8 @@ class $modify(AutoBotPlayLayer, PlayLayer) {
         }
     }
 
-    // Explicit start-up / state health check: (re)build the world whenever it is missing,
-    // empty (missed hook) or belongs to another level, and re-create dropped overlay nodes.
+    // Start-up health check: (re)build the world whenever it is missing, empty (missed hook) or
+    // belongs to another level, and re-create dropped overlay nodes.
     void ensureReady() {
         auto f = m_fields.self();
         bool levelChanged = f->levelPtr != (void*)m_level;
@@ -280,9 +316,11 @@ class $modify(AutoBotPlayLayer, PlayLayer) {
         f->havePrev = false; f->havePrevD = false;
         f->prevHoldDec = false; f->prevEdge = false;
         f->holdAge = 0; f->stuckFrames = 0; f->lastDySign = 0; f->stallTicks = 0; f->holdTicks = 0;
-        f->ticks = 0; f->lastOrb = -1; f->curPat = 0; f->tapPending = false;
+        f->ticks = 0; f->lastOrb = -1; f->curPat = 0; f->tapPending = false; f->stableFrames = 0;
+        f->planActs.clear(); f->planIdx = 0; f->planAge = 0;
         f->dashActive = false; f->dashT = 0; f->dashOrb = -1; f->prevDashHold = false;
         f->dir = 1; f->lastX = -1e9f;
+        f->chainA.clear(); f->chainB.clear();
         f->source = "-";
         traceReset();
         g_hist.clear();
@@ -378,15 +416,20 @@ class $modify(AutoBotPlayLayer, PlayLayer) {
         f->debugLabel->setVisible(visible);
         if (!visible) return;
         Phys& P = phys(s.mode, s.g);
+        std::string train = g_train.active
+            ? fmt::format("TRAIN {}/{} best {:.0f}% boost {} beam {}", g_train.attempts, g_train.maxAttempts,
+                          100.f * g_train.bestX / std::max(g_levelEnd, 1.f), g_train.boost, g_beamW)
+            : (g_train.finished ? std::string("TRAIN finished") : std::string("train off"));
         std::string text = fmt::format(
-            "BOT {} {} g{} {} HOLD {} dir {}\nX {:.0f} Y {:.0f} vy {:.2f} tick {}/{}\nSource: {}  {}\nBLUE {}f  ORANGE {}f  plan depth {} {} tunnel {}\nCoins ahead {} (got {})  orbs {}  spans {}  dyn {}\nPhys aH {:.2f} aR {:.2f} tap {:.2f} wave {:.2f}/{:.2f} dash x{:.2f}\nLearned: deaths {} cells {} | cache {} @ {:.0f}{}",
+            "BOT {} {} g{} {} HOLD {} dir {}  {}\nX {:.0f} Y {:.0f} vy {:.2f} tick {}/{}  flatfix {}\nSource: {}  {}  pick {}\nNo-jump {}f  jump {}f  plan {} {} tunnel {}\n{}\nCoins {} (got {})  orbs {} spans {} dyn {}\nPhys aH {:.2f} aR {:.2f} tap {:.2f} wave {:.2f}/{:.2f} dash x{:.2f}\nLearn: deaths {} cells {} | last {}\nCache {} @ {:.0f}{}",
             Mod::get()->getSettingValue<bool>("enabled") ? "ON" : "OFF", modeName(s.mode), s.g,
-            s.ground ? "GROUND" : "AIR", f->isHolding ? "YES" : "NO", s.dir,
-            s.x, s.y, s.vy, f->ticks, g_tun.startGuardTicks, f->source, f->info,
+            s.ground ? "GROUND" : "AIR", f->isHolding ? "YES" : "NO", s.dir, train,
+            s.x, s.y, s.vy, f->ticks, g_tun.startGuardTicks, f->flatFixes, f->source, f->info, f->pick,
             f->noClickScore, f->clickScore, f->planDepth, f->planDies ? "(X)" : "(ok)", f->tunnelTight ? "TIGHT" : "-",
+            f->orbThought.empty() ? std::string("orb: -") : f->orbThought,
             g_planCoins.size(), pop32(s.coinMask), g_orbs.size(), g_spans.size(), g_dyn.size(),
             P.aHold, P.aRel, P.tapV, P.waveUp, P.waveDown, g_dashMult,
-            g_deathCount, g_pen.size(), g_cache.size(), g_cacheEnd, g_cacheOK ? "" : " DESYNC");
+            g_deathCount, g_pen.size(), g_lastDeath, g_cache.size(), g_cacheEnd, g_cacheOK ? "" : " DESYNC");
         f->debugLabel->setString(text.c_str());
     }
 
@@ -407,14 +450,17 @@ class $modify(AutoBotPlayLayer, PlayLayer) {
         bool debug = mod->getSettingValue<bool>("debug-overlay");
         int H = (int)mod->getSettingValue<int64_t>("horizon");
 
-        int mode = M_CUBE;
-        if (p->m_isShip) mode = M_SHIP;
-        else if (p->m_isBird) mode = M_UFO;
-        else if (p->m_isBall) mode = M_BALL;
-        else if (p->m_isDart) mode = M_WAVE;
-        else if (p->m_isRobot) mode = M_ROBOT;
-        else if (p->m_isSpider) mode = M_SPIDER;
-        else if (p->m_isSwing) mode = M_SWING;
+        // auto-train: start / stop from the setting
+        bool wantTrain = mod->getSettingValue<bool>("auto-train") && enabled;
+        if (wantTrain && !g_train.active && !g_train.finished) {
+            trainReset();
+            g_train.active = true;
+            g_train.maxAttempts = (int)mod->getSettingValue<int64_t>("train-max-attempts");
+        }
+        if (!wantTrain && (g_train.active || g_train.finished)) trainReset();
+        if (g_train.active) H = std::min(150, H + 24 * g_train.boost);
+
+        int mode = modeOf(p);
         int g = p->m_isUpsideDown ? -1 : 1;
         float sc = std::fabs(p->getScaleX());
         if (sc < 0.3f || sc > 2.5f) sc = 1.f;
@@ -431,11 +477,15 @@ class $modify(AutoBotPlayLayer, PlayLayer) {
             softReset();
             f->info = "waiting for reset";
             updateDebug(s);
+            if (g_train.active && ++f->deadTicks >= 10) {      // auto-train: restart quickly
+                f->deadTicks = 0;
+                this->resetLevel();
+            }
             return;
         }
+        f->deadTicks = 0;
 
-        // teleport / checkpoint respawn without a resetLevel call
-        if (f->havePrev && std::fabs(s.x - f->prevX) > 200.f) softReset();
+        if (f->havePrev && std::fabs(s.x - f->prevX) > 200.f) softReset();   // checkpoint respawn
 
         if (f->tapPending) {
             releaseIfHolding();
@@ -449,7 +499,7 @@ class $modify(AutoBotPlayLayer, PlayLayer) {
         }
         s.dir = f->dir;
 
-        // stall / stale-flag guards (the bot must never sit silently on stale state)
+        // stall / stale-flag guards
         if (std::fabs(s.x - f->lastX) < 0.01f && dt > 0.004f) ++f->stallTicks; else f->stallTicks = 0;
         f->lastX = s.x;
         if (f->stallTicks > 180) { releaseIfHolding(); softReset(); }
@@ -457,10 +507,12 @@ class $modify(AutoBotPlayLayer, PlayLayer) {
         if (f->holdTicks > 900) { releaseIfHolding(); f->holdTicks = 0; }
         ++f->ticks;
 
-        refreshDynamics(frames);                              // moving / animated objects
+        refreshDynamics(frames);
 
         if (f->havePrev && f->prevMode == mode && f->prevG == g && dt > 0.004f)
             s.vy = (s.y - f->prevY) / frames;
+        if (mode == M_CUBE && f->havePrev && dt > 0.004f && std::fabs(s.y - f->prevY) < 0.02f) ++f->stableFrames;
+        else f->stableFrames = 0;
 
         bool grounded = p->m_isOnGround;
         float launch = 0.f;
@@ -469,6 +521,13 @@ class $modify(AutoBotPlayLayer, PlayLayer) {
         if (!grounded && supported && std::fabs(s.vy) < 0.6f) grounded = true;
         if (!grounded && g == 1 && s.y - half <= g_floorY + 0.5f && std::fabs(s.vy) < 0.6f) grounded = true;
         if (!grounded && g == -1 && s.y + half >= g_ceilY - 0.5f && std::fabs(s.vy) < 0.6f) grounded = true;
+        // Straight-line bug guard: if ground detection failed the jump rollout is a flat line.
+        // A surface under the cube (or no vertical motion for 2 frames) means it IS on the ground.
+        if (!grounded && mode == M_CUBE && std::fabs(s.vy) < 0.8f &&
+            (supported || f->stableFrames >= 2 || (g == 1 && s.y - half <= g_floorY + 2.f))) {
+            grounded = true;
+            ++f->flatFixes;
+        }
         s.ground = grounded;
         s.launch = supported ? launch : 0.f;
         if (grounded) f->holdAge = 0; else if (f->isHolding) ++f->holdAge;
@@ -479,7 +538,6 @@ class $modify(AutoBotPlayLayer, PlayLayer) {
             s.dash = true; s.dashT = f->dashT; s.dashAng = f->dashAng; s.dashFlip = f->dashFlip; s.orbUsed = f->dashOrb;
         }
 
-        // level floor / ceiling heights that are not objects; bottomless pits
         if (p->m_isOnGround && !supported) {
             if (g == 1) { if (std::fabs(g_floorY - (s.y - half)) > 0.5f) g_floorY = s.y - half; }
             else if (std::fabs(g_ceilY - (s.y + half)) > 0.5f) g_ceilY = s.y + half;
@@ -495,8 +553,7 @@ class $modify(AutoBotPlayLayer, PlayLayer) {
             }
         } else if (mode == M_CUBE || p->m_isOnGround) f->stuckFrames = 0;
 
-        if (enabled && !f->dashActive) learnPhysics(s, p->m_isOnGround, dt, frames);
-        else if (enabled) learnPhysics(s, p->m_isOnGround, dt, frames);
+        if (enabled) learnPhysics(s, p->m_isOnGround, dt, frames);
         if (f->havePrev && f->prevMode == mode && f->prevG == g && dt > 0.004f) {
             f->prevD = (s.y - f->prevY) / frames; f->havePrevD = true;
         } else f->havePrevD = false;
@@ -505,44 +562,59 @@ class $modify(AutoBotPlayLayer, PlayLayer) {
 
         if (g_tun.coinRouting) gatherPlanCoins(s.x, s.dir, g_tun.coinRange); else g_planCoins.clear();
 
-        // ---------------------------------------------------------- trajectories
         bool cube = mode == M_CUBE;
+        BeamOpts bo;                                              // shared by flying planners and chains
+        bo.wave = mode == M_WAVE;
+        bo.toggle = bo.wave ? 0.6f : 0.25f;
+        bo.coins = g_tun.coinRouting && coinsLeft(s);
+
+        // ---------------------------------------------------------- trajectories
         bool needPaths = preview || debug;
-        bool longGate = false;
-        if (cube && needPaths && s.ground) longGate = approachingObstacle(s, 150.f) || nearLedge(s);
-        if (f->draw) {
-            f->draw->clear();
-            f->draw->setVisible(preview);
-        }
+        if (f->draw) { f->draw->clear(); f->draw->setVisible(preview); }
+        int LH = std::max(g_tun.longHorizon, H);
         if (needPaths) {
             std::vector<CCPoint> a, b;
-            bool da = simPath(s, false, false, H, a);                       // 1: no input
-            bool db = simPath(s, true, !cube, H, b);                        // 2: jump now / hold
+            bool da = simPath(s, false, false, LH, a);                       // 5th: long no-jump / let-go line
+            bool db = simPath(s, true, !cube, H, b);                         // 2nd: jump now / hold
             f->noClickScore = (int)a.size() - 1; f->clickScore = (int)b.size() - 1;
+            bool refresh = preview && (f->ticks % 8 == 0 || f->chainA.empty());
+            if (refresh) {                                                   // never-ending chained paths
+                int W = std::max(1, g_tun.pathWindows) + 1;
+                if (cube) {
+                    f->chainBDies = chainCube(s, true, 48, W, bo.coins, f->chainB);     // 6th: jump now, keeps going
+                    f->chainADies = chainCube(s, false, 48, W, bo.coins, f->chainA);    // the bot's own plan
+                } else {
+                    f->chainADies = chainBeam(s, f->isHolding, 48, W, bo, f->chainA);
+                    f->chainB.clear();
+                }
+            }
             if (preview && f->draw) {
                 ccColor4F red{1.f, 0.05f, 0.05f, 1.f};
-                for (size_t i = 1; i < a.size(); ++i) f->draw->drawSegment(a[i - 1], a[i], 2.f, {0.15f, 0.65f, 1.f, 0.95f});
-                for (size_t i = 1; i < b.size(); ++i) f->draw->drawSegment(b[i - 1], b[i], 2.f, {1.f, 0.55f, 0.12f, 0.95f});
-                for (auto& dpt : g_deaths) drawX(f->draw, dpt, {1.f, 0.4f, 0.f, 0.8f}, 5.f);   // learned failure points
+                for (auto& dpt : g_deaths) drawX(f->draw, dpt, {1.f, 0.4f, 0.f, 0.8f}, 5.f);
+                for (size_t i = 1; i < a.size(); ++i) f->draw->drawSegment(a[i - 1], a[i], 1.5f, {0.15f, 0.65f, 1.f, 0.85f});
+                for (size_t i = 1; i < b.size(); ++i) f->draw->drawSegment(b[i - 1], b[i], 1.5f, {1.f, 0.55f, 0.12f, 0.9f});
                 if (da && !a.empty()) drawX(f->draw, a.back(), red);
                 if (db && !b.empty()) drawX(f->draw, b.back(), red);
-                std::vector<CCPoint> o;                                      // 4: orb touch / tap
+                for (size_t i = 1; i < f->chainB.size(); ++i) f->draw->drawSegment(f->chainB[i - 1], f->chainB[i], 1.f, {1.f, 1.f, 1.f, 0.55f});
+                if (f->chainBDies && !f->chainB.empty()) drawX(f->draw, f->chainB.back(), {0.8f, 0.2f, 0.2f, 0.8f}, 5.f);
+                for (size_t i = 1; i < f->chainA.size(); ++i) f->draw->drawSegment(f->chainA[i - 1], f->chainA[i], 2.5f, {0.2f, 1.f, 0.35f, 0.95f});
+                if (f->chainADies && !f->chainA.empty()) drawX(f->draw, f->chainA.back(), red);
+                // 4th: orb touch / tap (with buffering and dash holds)
                 bool orbNear = false;
-                { S t = s; for (int i = 0; i < 60 && !orbNear; ++i) { if (!t.ground && orbCand(t)) orbNear = true; if (!stepGen(t, false)) break; } }
+                { S t = s; for (int i = 0; i < 60 && !orbNear; ++i) { if (orbCand(t)) orbNear = true; if (!stepGen(t, false)) break; } }
                 if (orbNear) {
-                    bool dO = orbForkPath(s, H, o);
+                    std::vector<CCPoint> o;
+                    bool dO = orbForkPath(s, LH, o);
                     for (size_t i = 1; i < o.size(); ++i) f->draw->drawSegment(o[i - 1], o[i], 2.f, {0.9f, 0.2f, 1.f, 0.95f});
                     if (dO && !o.empty()) drawX(f->draw, o.back(), red);
                 }
-                if (longGate) {                                              // 5 / 6: long range
-                    int LH = std::max(g_tun.longHorizon, H);
-                    std::vector<CCPoint> la, lb;
-                    bool dla = simPath(s, false, false, LH, la);
-                    bool dlb = simPath(s, true, false, LH, lb);              // keeps going after landing
-                    for (size_t i = 1; i < la.size(); ++i) f->draw->drawSegment(la[i - 1], la[i], 1.f, {0.7f, 0.7f, 0.7f, 0.6f});
-                    for (size_t i = 1; i < lb.size(); ++i) f->draw->drawSegment(lb[i - 1], lb[i], 1.f, {1.f, 1.f, 1.f, 0.6f});
-                    if (dla && !la.empty()) drawX(f->draw, la.back(), {0.8f, 0.2f, 0.2f, 0.8f}, 5.f);
-                    if (dlb && !lb.empty()) drawX(f->draw, lb.back(), {0.8f, 0.2f, 0.2f, 0.8f}, 5.f);
+                if (!cube && g_tun.showAll) {                                // every flying candidate, dimmed
+                    for (const Traj& t : f->trajs) {
+                        bool chosen = t.name == f->pick;
+                        ccColor4F c = t.col; c.a = chosen ? 0.9f : 0.28f;
+                        for (size_t i = 1; i < t.path.size(); ++i) f->draw->drawSegment(t.path[i - 1], t.path[i], chosen ? 2.f : 1.f, c);
+                        if (t.dies && !t.path.empty()) drawX(f->draw, t.path.back(), {1.f, 0.1f, 0.1f, 0.35f}, 4.f);
+                    }
                 }
             }
         }
@@ -557,6 +629,7 @@ class $modify(AutoBotPlayLayer, PlayLayer) {
 
         bool heldBefore = f->isHolding;
         f->info.clear();
+        f->orbThought.clear();
         f->source = "live";
 
         // ---------------------------------------------------------- start-of-level guard
@@ -574,6 +647,15 @@ class $modify(AutoBotPlayLayer, PlayLayer) {
         bool wantHold = false;
         bool tapStyle = false;                                // cube-style one-frame press
 
+        // ---------------------------------------------------------- dash: hold vs release (before the cache)
+        if (f->dashActive) {
+            DashDecision dd = dashDecide(s, H);
+            wantHold = dd.hold && f->dashT < cfg::DASH_MAX;
+            decided = true;
+            f->source = "dash";
+            f->info = fmt::format("dash {} (release in {})", wantHold ? "HOLD" : "RELEASE", dd.bestK);
+        }
+
         // ---------------------------------------------------------- per-level cache
         if (!decided && g_tun.useCache) {
             bool ch;
@@ -583,70 +665,65 @@ class $modify(AutoBotPlayLayer, PlayLayer) {
             }
         }
 
-        // ---------------------------------------------------------- dash: hold vs release
-        if (!decided && f->dashActive) {
-            DashDecision dd = dashDecide(s, H);
-            wantHold = dd.hold && f->dashT < cfg::DASH_MAX;
-            decided = true;
-            f->info = fmt::format("dash {} (release in {})", wantHold ? "HOLD" : "RELEASE", dd.bestK);
-        }
-
         if (!decided) {
             if (cube) {
-                bool coinSearch = g_tun.coinRouting && coinsLeft(s);
+                bool coinSearch = bo.coins;
                 CubeDecision cd = cubeDecide(s, H, coinSearch, g_tun.longHorizon);
                 f->clickScore = cd.a.frames; f->noClickScore = cd.b.frames;
-                wantHold = cd.press;
-                tapStyle = true;
+                wantHold = cd.press || cd.buffer;
+                tapStyle = cd.press && !cd.buffer;
                 decided = true;
-                f->info = fmt::format("{} edge{} ledge{} appr{} over{}{}{}", cd.why, cd.topEdge ? 1 : 0, cd.nearLedgeF ? 1 : 0,
+                f->info = fmt::format("{} edge{} ledge{} appr{} over{}{}{}{}", cd.why, cd.topEdge ? 1 : 0, cd.nearLedgeF ? 1 : 0,
                                       cd.approaching ? 1 : 0, cd.overhead ? 1 : 0, cd.longUsed ? " LONG" : "",
-                                      coinSearch ? " COIN" : "");
+                                      cd.forced ? " FORCED-JUMP" : "", coinSearch ? " COIN" : "");
+                if (g_tun.orbThinking && (cd.orbAhead || orbCand(s))) {
+                    // explicit orb reasoning: what each way of taking (or skipping) the orb is worth
+                    auto fmtV = [](float v) { return v < -1e8f ? std::string("unsafe") : fmt::format("{:.0f}", v); };
+                    f->orbThought = fmt::format("orb in {}f: tap {} buffer {} skip {} -> {}{}", cd.tOrb, fmtV(cd.va), fmtV(cd.vc),
+                                                fmtV(cd.vb), cd.buffer ? "BUFFER click" : (cd.press ? "TAP" : "wait/skip"),
+                                                (cd.va < -1e8f && cd.vc < -1e8f) ? " (no safe landing)" : "");
+                }
             } else {
-                BeamOpts bo;
-                bo.wave = mode == M_WAVE;
-                bo.toggle = bo.wave ? 0.6f : 0.25f;
-                bo.coins = g_tun.coinRouting && coinsLeft(s);
-                wallGuides(s, 420.f, bo.guides);                         // steer toward open gaps
-                portalGuides(s, 360.f, bo.guides);                       // portal entry alignment
+                std::vector<Guide> gaps, portals;
+                wallGuides(s, 420.f, gaps);                               // steer toward open gaps
+                portalGuides(s, 360.f, portals);                          // portal entry alignment
+                bo.guides = gaps;
+                bo.guides.insert(bo.guides.end(), portals.begin(), portals.end());
                 Tunnel tun = tunnelAhead(s, 300.f);
                 f->tunnelTight = tun.tight;
-                if (tun.tight) bo.toggle = 0.05f;                        // spam allowed in tight tunnels
-                BeamResult r = beamPlan(s, f->isHolding, std::min(H, 90), bo);
-                f->planDepth = r.depth; f->planDies = r.dies;
-                wantHold = r.hold;
-                const char* tag = "beam";
-                std::vector<CCPoint>* pathOut = &r.path;
-                FanResult fr;
-                if (tun.tight || r.dies) {                               // fan: durations x cadences x phases
-                    fr = fanPlan(s, f->isHolding, std::min(H, 90));
-                    if (fr.ok && (fr.frames > r.depth || (tun.tight && fr.frames >= r.depth))) {
-                        wantHold = fr.hold; tag = fr.patCode ? "spam" : "fan";
-                        f->curPat = fr.patCode;
-                        f->planDepth = fr.frames; f->planDies = fr.frames < std::min(H, 90);
-                        pathOut = &fr.path;
-                    } else f->curPat = 0;
-                } else f->curPat = 0;
-                if (preview && f->draw && pathOut) {
-                    for (size_t i = 1; i < pathOut->size(); ++i)
-                        f->draw->drawSegment((*pathOut)[i - 1], (*pathOut)[i], 2.5f, {0.2f, 1.f, 0.35f, 0.95f});
-                    if (f->planDies && !pathOut->empty()) drawX(f->draw, pathOut->back(), {1.f, 0.05f, 0.05f, 1.f});
+                if (tun.tight) bo.toggle = 0.05f;
+                int Hb = std::min(H, 90);
+                bool reuse = !tun.tight && f->planAge > 0 && f->planAge < g_tun.replanEvery &&
+                             f->planIdx < f->planActs.size() && !f->planDies;
+                if (reuse) {                                              // cheap tick: follow the plan already made
+                    wantHold = f->planActs[f->planIdx] != 0;
+                    ++f->planIdx; ++f->planAge;
+                    f->info = fmt::format("{} (plan reuse {}/{})", f->pick, f->planAge, g_tun.replanEvery);
+                } else {
+                    BeamResult r = beamPlan(s, f->isHolding, Hb, bo);
+                    f->planDepth = r.depth; f->planDies = r.dies;
+                    FlyPick pk = flyingPlan(s, f->isHolding, Hb, bo, r, tun.tight || r.dies, gaps, portals, f->trajs);
+                    wantHold = pk.hold;
+                    f->curPat = pk.pat;
+                    f->pick = pk.name;
+                    f->planDepth = pk.frames; f->planDies = pk.dies;
+                    f->planActs = pk.acts; f->planIdx = 1; f->planAge = 1;
+                    f->info = fmt::format("{} of {} trajectories  guides{} spans{}", pk.name, f->trajs.size(), bo.guides.size(), tun.spans);
                 }
                 decided = true;
-                f->info = fmt::format("{} guides{} spans{}", tag, bo.guides.size(), tun.spans);
             }
         }
 
         // ---------------------------------------------------------- execute
-        bool wantsPress = wantHold && !heldBefore;
         int orbIdx = -1;
-        if (wantsPress && mode != M_WAVE) { orbIdx = orbOverlapIdx(s); if (orbIdx == s.orbUsed) orbIdx = -1; }
+        if (wantHold && mode != M_WAVE) { orbIdx = orbOverlapIdx(s); if (orbIdx == s.orbUsed) orbIdx = -1; }
         bool dashOrb = orbIdx >= 0 && g_orbs[(size_t)orbIdx].kind >= OK_DASH;
+        bool keepHold = wantHold && heldBefore;
 
-        if (tapStyle && wantHold && !dashOrb && f->source != "cache") tapJump(s.x);
+        if (tapStyle && wantHold && !dashOrb && !keepHold && f->source != "cache") tapJump(s.x);
         else setHold(wantHold);
 
-        if (orbIdx >= 0) {
+        if (orbIdx >= 0 && f->isHolding) {                    // a click (tap or buffered hold) reached an orb
             f->lastOrb = orbIdx;
             if (dashOrb) {
                 f->dashActive = true; f->dashT = 0; f->dashOrb = orbIdx;
@@ -668,19 +745,20 @@ class $modify(AutoBotPlayLayer, PlayLayer) {
 
     // ------------------------------------------------------------ learning hooks
     void destroyPlayer(PlayerObject* player, GameObject* obj) {
-        if (player == m_player1 && Mod::get()->getSettingValue<bool>("enabled") && g_tun.learning) {
+        if (player == m_player1 && Mod::get()->getSettingValue<bool>("enabled")) {
             float dx = player->getPositionX();
-            int mode = M_CUBE;
-            auto p = player;
-            if (p->m_isShip) mode = M_SHIP; else if (p->m_isBird) mode = M_UFO; else if (p->m_isBall) mode = M_BALL;
-            else if (p->m_isDart) mode = M_WAVE; else if (p->m_isRobot) mode = M_ROBOT;
-            else if (p->m_isSpider) mode = M_SPIDER; else if (p->m_isSwing) mode = M_SWING;
+            int mode = modeOf(player);
             g_deaths.push_back(player->getPosition());
             if (g_deaths.size() > 60) g_deaths.erase(g_deaths.begin());
-            learnFromDeath(mode);                                  // penalise the failing actions / cadences
-            if (!g_cache.empty() && g_cacheEnd >= dx - 10.f) invalidateCacheFrom(dx - 300.f);
-            commitTrace(dx - 150.f);                               // keep the validated prefix
-            saveCache();
+            if (g_train.active) trainOnDeath(dx);
+            if (g_tun.learning) {
+                learnFromDeath(mode, dx);                              // penalise the failing press / let-go / cadence
+                log::info("[TrajectoryBot] death at x={:.0f} mode={} -> {} (penalty cells {}, boost {})",
+                          dx, modeName(mode), g_lastDeath, g_pen.size(), g_train.boost);
+                if (!g_cache.empty() && g_cacheEnd >= dx - 10.f) invalidateCacheFrom(dx - 300.f);
+                commitTrace(dx - 150.f);
+                saveCache();
+            }
         }
         PlayLayer::destroyPlayer(player, obj);
     }
@@ -689,6 +767,11 @@ class $modify(AutoBotPlayLayer, PlayLayer) {
         if (Mod::get()->getSettingValue<bool>("enabled")) {
             commitTrace(1e9f);
             saveCache();
+            if (g_train.active) {
+                g_train.active = false;
+                g_train.finished = true;
+                log::info("[TrajectoryBot] training finished: level completed after {} attempts", g_train.attempts);
+            }
         }
         PlayLayer::levelComplete();
     }
@@ -699,11 +782,13 @@ class $modify(AutoBotPlayLayer, PlayLayer) {
         PlayLayer::resetLevel();
         m_fields->isHolding = false;                               // the game cleared the buttons
         softReset();
+        if (g_deathCount > 0) decayPenalties(0.97f);               // old mistakes fade slowly
     }
 
     void onQuit() {
         saveCache();
         clearLearning();
+        trainReset();
         clearWorld();
         g_deaths.clear();
         g_planCoins.clear();
