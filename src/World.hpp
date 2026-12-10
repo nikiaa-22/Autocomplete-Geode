@@ -44,6 +44,7 @@ inline std::vector<int> g_spanOf;               // box index -> span index (-1)
 inline std::vector<Tracked> g_tracked;
 inline std::vector<DynBox> g_dyn;
 inline size_t g_scanCursor = 0;
+inline float g_levelEnd = 1.f;
 
 inline int orbKindFor(int id) {
     switch (id) {
@@ -70,7 +71,7 @@ inline bool isAnimatedHazardId(int id) { return id == 918 || id == 919 || id == 
 inline void clearWorld() {
     g_boxes.clear(); g_cols.clear(); g_orbs.clear(); g_coins.clear(); g_planCoins.clear();
     g_portals.clear(); g_dirX.clear(); g_spans.clear(); g_spanOf.clear(); g_tracked.clear();
-    g_dyn.clear(); g_colMin = 0; g_scanCursor = 0;
+    g_dyn.clear(); g_colMin = 0; g_scanCursor = 0; g_levelEnd = 1.f;
 }
 
 template <class F>
@@ -228,6 +229,8 @@ inline void buildWorld(PlayLayer* pl) {
             for (int c = std::max(c1, 0); c <= c2 && c < n; ++c) g_cols[c].push_back(idx);
         }
     }
+    for (auto& b : g_boxes) g_levelEnd = std::max(g_levelEnd, b.x2);
+    for (auto& o : g_orbs) g_levelEnd = std::max(g_levelEnd, o.x);
     auto byX = [](const auto& a, const auto& b) { return a.x < b.x; };
     std::sort(g_orbs.begin(), g_orbs.end(), byX);
     std::sort(g_coins.begin(), g_coins.end(), byX);
