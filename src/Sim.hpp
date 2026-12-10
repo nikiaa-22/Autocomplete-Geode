@@ -29,6 +29,8 @@ struct S {
     int padUsed;
     int lastOrbSeen;
     int orbArc;         // distinct orbs the path passed through
+    int fired;          // orbs actually activated
+    int lastFired;
     uint32_t coinMask;  // collected coins (bit i == g_planCoins[i])
     bool touch;         // touched a solid this frame (wave hugging penalty)
 };
@@ -38,7 +40,7 @@ inline S makeState(float x, float y, float vy, float speed, bool ground, bool he
     S s{};
     s.x = x; s.y = y; s.vy = vy; s.speed = speed; s.ground = ground; s.held = held;
     s.g = g; s.mode = mode; s.half = half; s.holdAge = holdAge; s.dir = dir;
-    s.orbUsed = s.padUsed = s.lastOrbSeen = -1;
+    s.orbUsed = s.padUsed = s.lastOrbSeen = s.lastFired = -1;
     return s;
 }
 
@@ -157,6 +159,8 @@ inline void applyOrb(S& s, const Orb& o, int idx) {
     s.ground = false;
     s.launch = 0.f;
     s.orbUsed = idx;
+    s.lastFired = idx;
+    ++s.fired;
 }
 
 inline void applyPad(S& s, const Box& b) {
@@ -184,8 +188,8 @@ inline bool stepGen(S& s, bool hold) {
     s.touch = false;
     float dxMove = s.speed * (float)s.dir;
 
-    // orbs: a fresh click while overlapping an orb fires it
-    if (edge && s.mode != M_WAVE) {
+    // orbs: a click -- fresh OR buffered (button already held when the orb is touched) -- fires it
+    if (hold && s.mode != M_WAVE) {
         int oi = orbOverlapIdx(s);
         if (oi >= 0 && oi != s.orbUsed) {
             applyOrb(s, g_orbs[oi], oi);
