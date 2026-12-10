@@ -27,10 +27,11 @@ namespace cfg {
     // --- search scoring ---
     constexpr float COIN_REWARD = 4000.f;         // only counted on fully surviving plans
     constexpr float ORB_ARC_BONUS = 60.f;         // prefers jump arcs that pass orbs
-    constexpr float PEN_WEIGHT = 40.f;            // learned death penalties
-    constexpr size_t BEAM_W = 40;
+    constexpr float PEN_WEIGHT = 40.f;
+    constexpr float ORB_FIRE_BONUS = 120.f;       // plans that actually fire a validated orb            // learned death penalties
+    constexpr size_t BEAM_W = 32;
     constexpr int PLAN_COINS_MAX = 32;
-    constexpr int HIST_LEN = 48;                  // frames of input history kept for death analysis
+    constexpr int HIST_LEN = 120;                  // frames of input history kept for death analysis
 }
 
 struct Tunables {
@@ -41,7 +42,13 @@ struct Tunables {
     int longHorizon = 180;        // 5th / 6th trajectories
     float closeOverhead = 24.f;   // cube: no jump if an object is this close above
     float coinRange = 520.f;
+    bool orbThinking = true;
+    int pathWindows = 3;          // long trajectory = this many chained planning windows
+    bool showAll = true;
+    int replanEvery = 2;          // flying modes: full re-plan every N ticks, the plan's own inputs in between
 };
 inline Tunables g_tun;
+inline size_t g_beamW = cfg::BEAM_W;           // widened by auto-train when it keeps failing
+inline float g_penGain = 1.f;                  // penalty strength (auto-train raises it)
 inline float g_dashMult = cfg::DASH_MULT;
 }
